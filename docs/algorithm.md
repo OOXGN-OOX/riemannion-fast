@@ -78,10 +78,10 @@ Compute the SVD of $K$. Replace each singular value above $10^{-7}$ times the la
 
 ### 4. Restore the rank and transport momentum
 
-With learning rate $\eta$ and weight decay $\lambda$, keep the leading $r$ singular components of the proposed update.
+With learning rate $\eta$ and weight decay $\lambda$, truncate the proposed update to rank $r$. The brackets denote reconstruction from the leading $r$ singular components.
 
 ```math
-X_{+} = \operatorname{SVD}_r\big((1-\eta\lambda)X - \eta D\big)
+X_{+} = [(1-\eta\lambda)X - \eta D]_r
 ```
 
 The optimizer reorthogonalizes both bases with QR and refines the spectrum with an $r \times r$ SVD. `sigma_floor` bounds the retained singular values from below. The balanced factors written back to the model are
