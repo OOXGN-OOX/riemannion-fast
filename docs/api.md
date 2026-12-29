@@ -19,7 +19,7 @@ from riemannion_fast import riemannion_for_peft
 optimizer = riemannion_for_peft(
     model, lr=1e-4, momentum=0.9, weight_decay=0.00316,
     init_scale=1e-6, sigma_floor=1e-8, adapter="default",
-    seed=7, verbose=False, use_triton=True,
+    seed=7, verbose=False, use_triton=True, svd_workers=1,
 )
 ```
 
@@ -36,6 +36,7 @@ Construct the optimizer **before the first training forward pass**. The factory 
 | `seed` | `None` | CPU generator seed for initialization. Seed the model separately |
 | `verbose` | `True` | Report the number of pairs and auxiliary parameters |
 | `use_triton` | `True` | Fast factory only. Set to `False` to use PyTorch kernels on CUDA |
+| `svd_workers` | `1` | Fast factory only. Maximum number of concurrent CPU SVD calls for cores wider than 32 |
 
 ### Explicit groups
 
@@ -53,7 +54,13 @@ optimizer = RiemannionFast([
 
 The order is `[A, B]` with shapes `(r, n)` and `(m, r)`, on one device, with `2*r <= min(m, n)`. Supply full-rank factors. For a warm start leave both loaded weights intact. Check [the minimal example](../examples/minimal.py) for a complete script.
 
-Both classes accept `lr`, `momentum`, `weight_decay`, `sigma_floor`, `adam_betas=(0.9, 0.999)` and `adam_eps=1e-8`. Only `RiemannionFast` accepts `use_triton`. A missing gradient for one factor counts as zero. A pair missing both gradients skips the update, decay and step counter.
+Both classes accept `lr`, `momentum`, `weight_decay`, `sigma_floor`, `adam_betas=(0.9, 0.999)` and `adam_eps=1e-8`. Only `RiemannionFast` accepts `use_triton` and the keyword-only `svd_workers`. A missing gradient for one factor counts as zero. A pair missing both gradients skips the update, decay and step counter.
+
+### High ranks on CUDA
+
+For rank 32 or 64 with hundreds of pairs, start with `svd_workers=4` or `6` and benchmark on the target machine. Set `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1` before starting Python for this comparison. These environment variables affect other CPU operations in the process. Each worker can otherwise launch its own parallel LAPACK call.
+
+The default of one worker keeps SVD calls serial. Larger values split batches of at least 16 cores into independent chunks, with at most one worker per eight matrices. The setting affects both batched CUDA paths. It leaves the reference step, cores up to size 32 and checkpoint format unchanged. Pass the setting again when constructing a new optimizer for resume.
 
 ### LOI and diagnostics
 

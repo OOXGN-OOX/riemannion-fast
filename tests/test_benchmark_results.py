@@ -34,6 +34,7 @@ def test_step_samples():
     assert set(rows) == set(product(PAIRS, ("8", "16", "32", "64"), METHODS))
     for (profile, _, _), row in rows.items():
         assert int(row["pairs"]) == PAIRS[profile]
+        assert int(row["svd_workers"]) == (6 if row["method"] in ("batched", "triton") else 0)
         times = timings(row, 10)
         assert float(row["median_ms"]) == pytest.approx(median(times), abs=0.000051)
         p95 = quantiles(times, n=100, method="inclusive")[94]

@@ -16,7 +16,7 @@ On PowerShell, set `$env:OMP_NUM_THREADS = "1"` and `$env:MKL_NUM_THREADS = "1"`
 | Test file | Coverage |
 | --- | --- |
 | [test_math.py](../tests/test_math.py) | Dense FP64 oracle, sign flips, zero-B factory initialization, rank-one batches, LOI rollback |
-| [test_batched.py](../tests/test_batched.py) | Triton kernels, one-step equivalence, missing gradients, live scheduler groups, drift, replay and convergence |
+| [test_batched.py](../tests/test_batched.py) | Triton kernels, high-rank updates, packed and parallel SVD, missing gradients, schedulers, replay and convergence |
 | [test_riemannion.py](../tests/test_riemannion.py) | Failed Cholesky, delayed gradients, mixed dtypes, checkpoint storage and precision |
 | [test_contract.py](../tests/test_contract.py) | Parameter validation, adapter selection, scaled spectra, closures and state ownership |
 | [test_integration.py](../tests/test_integration.py) | Actual PEFT layers on a tiny randomly initialized Llama, LOI, model and optimizer restore, Trainer with accumulation |

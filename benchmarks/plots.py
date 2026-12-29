@@ -12,13 +12,12 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FixedLocator, StrMethodFormatter
 
-COLORS = ["#66778d", "#aa5a15", "#4b55ac", "#0c7895", "#007354"]
+COLORS = ["#66778d", "#aa5a15", "#4b55ac", "#007354"]
 LABELS = {
     "adamw": "AdamW",
     "adamuon": "AdaMuon",
     "reference": "Reference",
-    "batched": "Batched PyTorch",
-    "triton": "Fast · Triton",
+    "triton": "Fast",
 }
 PROFILES = {
     "qwen35-4b": "Qwen3.5-4B",
@@ -66,38 +65,45 @@ def save(fig, path):
 
 def step_chart(root):
     data = rows(root, "steps.csv")
+    workers = next(r["svd_workers"] for r in data if r["method"] == "triton" and r["rank"] == "64")
     fig = frame(
         root,
-        "Optimizer step by projection profile",
-        "Rank 16   /   BF16 factors   /   Median of 10 steps in ms   /   Lower is faster",
+        "Riemannion optimizer step",
+        f"BF16 factors   /   Fast with Triton   /   SVD worker limit {workers}   /   Median step in ms",
+        height=5.8,
     )
-    ax = axes(fig, [0.205, 0.16, 0.715, 0.535])
-    for i, method in enumerate(["reference", "batched", "triton"]):
-        values = [
-            float(
-                next(
-                    r["median_ms"]
-                    for r in data
-                    if r["profile"] == profile and r["method"] == method and r["rank"] == "16"
-                )
+    times = {(r["profile"], r["rank"], r["method"]): float(r["median_ms"]) for r in data}
+    for i, rank in enumerate(("16", "64")):
+        ax = axes(fig, [0.20 + i * 0.41, 0.17, 0.345, 0.52])
+        for method, color, shift in [("reference", COLORS[2], 0.16), ("triton", COLORS[3], -0.16)]:
+            values = [times[p, rank, method] for p in PROFILES]
+            bars = ax.barh(
+                [3 - k + shift for k in range(4)],
+                values,
+                height=0.25,
+                label=LABELS[method],
+                color=color,
             )
-            for profile in PROFILES
-        ]
-        y = [3 - k + (1 - i) * 0.235 for k in range(4)]
-        bars = ax.barh(y, values, height=0.18, label=LABELS[method], color=COLORS[i + 2])
-        ax.bar_label(bars, labels=[f"{v:,.1f}" for v in values], padding=5, size=9.5, color=INK)
-    ax.set_xlim(0, ax.get_xlim()[1] * 1.09)
-    ax.set_yticks(range(3, -1, -1), list(PROFILES.values()), weight="bold", color=INK, size=11)
-    ax.xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
-    ax.grid(axis="x", color="#dbe4ec")
+            ax.bar_label(bars, labels=[f"{v:,.1f}" for v in values], padding=4, size=10, color=INK)
+        ax.set_xlim(0, ax.get_xlim()[1] * 1.22)
+        ax.set_yticks(
+            range(3, -1, -1),
+            list(PROFILES.values()) if not i else [""] * 4,
+            weight="bold",
+            color=INK,
+            size=11,
+        )
+        ax.xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+        ax.grid(axis="x", color="#dbe4ec")
+        ax.set_title(f"Rank {rank}", loc="left", color=INK, weight="bold", pad=10)
     ax.legend(
-        loc="lower left",
-        bbox_to_anchor=(-0.01, 1.015),
-        ncol=3,
+        loc="lower right",
+        bbox_to_anchor=(1, 1.02),
+        ncol=2,
         frameon=False,
         handlelength=1,
         labelcolor=INK,
-        fontsize=11,
+        fontsize=10,
         borderaxespad=0,
     )
     save(fig, root / "step.png")
@@ -111,7 +117,7 @@ def convergence_chart(root):
         "Mean validation MSE across three seeds   /   Log scale   /   Lower is better",
     )
     ax = axes(fig, [0.115, 0.19, 0.60, 0.54])
-    for method, color, style in zip(LABELS, COLORS, ["-", "-", "-", "--", ":"]):
+    for method, color, style in zip(LABELS, COLORS, ["-", "-", "-", ":"]):
         subset = [r for r in data if r["method"] == method and r["seed"] != "0"]
         steps = sorted({int(r["step"]) for r in subset})
         values = [
@@ -147,8 +153,8 @@ def training_chart(root):
     ax = axes(fig, [0.285, 0.17, 0.61, 0.59])
     samples = [[float(r["input_tokens_s"]) for r in data if r["method"] == m] for m in LABELS]
     values = [median(row) for row in samples]
-    ax.barh(range(4, -1, -1), values, height=0.59, color=COLORS)
-    for y, row in zip(range(4, -1, -1), samples):
+    ax.barh(range(len(LABELS) - 1, -1, -1), values, height=0.59, color=COLORS)
+    for y, row in zip(range(len(LABELS) - 1, -1, -1), samples):
         for width, color in [(3.5, "white"), (1.8, INK)]:
             ax.hlines(y, min(row), max(row), colors=color, linewidth=width)
             ax.vlines([min(row), max(row)], y - 0.11, y + 0.11, colors=color, linewidth=width)
@@ -161,7 +167,9 @@ def training_chart(root):
             color=INK,
             size=14,
         )
-    ax.set_yticks(range(4, -1, -1), list(LABELS.values()), weight="bold", size=14, color=INK)
+    ax.set_yticks(
+        range(len(LABELS) - 1, -1, -1), list(LABELS.values()), weight="bold", size=14, color=INK
+    )
     ax.set_xlim(0, max(map(max, samples)) * 1.19)
     ax.grid(axis="x", color="#dbe4ec")
     save(fig, root / "training.png")

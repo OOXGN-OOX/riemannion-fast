@@ -1,54 +1,112 @@
-# How the optimizer updates a LoRA pair
+# How Riemannion updates a LoRA pair
 
-[API](api.md) · [Verification](testing.md) · [Performance](benchmarks.md)
+[API](api.md) · [Verification](testing.md) · [Benchmarks](benchmarks.md)
 
-The method and gradient-informed initialization are from [Bogachev et al., *LoRA meets Riemannion*](https://arxiv.org/abs/2507.12142). This note describes the coordinates, numerical choices and batching used in [the reference](../riemannion.py) and [the fast implementation](../riemannion_fast.py).
+Riemannion updates the adapter matrix $X = BA$ at fixed rank $r$. The [reference implementation](../riemannion.py) processes one pair at a time. [Riemannion Fast](../riemannion_fast.py) batches the same operations on CUDA. Both work with thin factors and small square matrices. The largest SVD is $2r \times 2r$.
 
-## From factor gradients to a tangent vector
+The method and loss-informed initialization follow [Bogachev et al., *LoRA meets Riemannion*](https://arxiv.org/abs/2507.12142).
 
-Write the unscaled adapter as $X=BA=U\Sigma V^\top$, where $B$ has shape $m\times r$ and $A$ has shape $r\times n$. PEFT scaling is already included in the gradients. For any invertible $S$, the factors $BS$ and $S^{-1}A$ represent the same adapter. A meaningful comparison uses the product and the transported momentum in ambient coordinates.
+## Starting point
 
-The optimizer computes the initial thin SVD by factoring $B$ and $A^\top$ with QR and decomposing the $r\times r$ core. The first backward pass used the original factors. With $B=UH$, $A=K V^\top$ and $G=\nabla_X L$, the two linear systems are
+For a layer with $n$ inputs and $m$ outputs, the optimizer stores a thin SVD of the unscaled adapter. PEFT includes its scaling factor in the gradients.
 
-$$
-H^\top (U^\top G)=g_A,\qquad K(GV)^\top=g_B^\top.
-$$
+```math
+X = BA = U\Sigma V^\top
+```
 
-Here $H=U^\top B$ and $K=AV$. `_balanced_grads` solves both systems in FP32 on the first active step of each pair. A pair skipped before a checkpoint follows this path when it first receives a gradient. After an update, the weights are $U\sqrt{\Sigma}$ and $\sqrt{\Sigma}V^\top$, so subsequent steps use diagonal scaling. Rank-deficient input factors can make these solves singular. The factory handles the usual all-zero $B$ before the first forward pass.
+| Factor | Shape | Role |
+| --- | --- | --- |
+| $B$ | $m \times r$ | Output weights |
+| $A$ | $r \times n$ | Input weights |
+| $U$, $V$ | $m \times r$, $n \times r$ | Orthonormal bases |
+| $\Sigma$ | $r \times r$ | Diagonal matrix of singular values |
 
-The orthogonal tangent projector is
+**Fresh adapter.** An all-zero $B$ gives rank zero. Before the first forward pass, the PEFT factory chooses a random orthonormal left basis, keeps the row space of $A$ and sets each singular value to `init_scale`. This introduces a small perturbation. For a loss-informed start, [LOI](../examples/loi_initialization.py) uses repeated backward passes and a randomized SVD to choose both subspaces.
 
-$$
-P_X(Z)=UU^\top Z+ZVV^\top-UU^\top ZVV^\top.
-$$
+**Existing adapter.** Supply full-rank factors with $2r \leq \min(m,n)$. On the first active step, QR factorizations of $B$ and $A^\top$ reduce the initial SVD to an $r \times r$ matrix.
 
-Store a tangent vector as $UCV^\top+U_\perp V^\top+UV_\perp^\top$. For the gradient, $C=U^\top GV$, $U_\perp=GV-UC$ and $V_\perp=G^\top U-VC^\top$. The dense $G$ is only needed by the small test oracle.
+## From factor gradients to the update
 
-## Momentum, direction and retraction
+### 1. Recover the gradient in the current basis
 
-1. Combine the projected gradient with the previously transported momentum, $M=\beta\widetilde M+P_X(G)$.
-2. Factor the two perpendicular components with QR. In the augmented bases the momentum has the following small block form.
+For every invertible $S$, the factors $BS$ and $S^{-1}A$ give the same product. Their gradients depend on the chosen factors. The first backward pass therefore needs a change of basis.
 
-   $$
-   \begin{bmatrix} C & R_v^\top \\ R_u & 0 \end{bmatrix}
-   $$
+Let $G = \nabla_X L$ and let $g_A$ and $g_B$ be the gradients from autograd. Write $B = UH$ and $A = JV^\top$, where $H = U^\top B$ and $J = AV$. On each pair’s first active step, `_balanced_grads` solves two systems in FP32.
 
-3. Compute a polar factor by replacing singular values above $10^{-7}$ times the largest with one and the others with zero. Project the result onto the tangent space to obtain $D$.
-4. Retract by truncating the SVD of $(1-\eta\lambda)X-\eta D$ to rank $r$. Reorthogonalize the factors, apply the singular-value floor, then write the balanced weights.
-5. Transport $M$ by projection onto the tangent space at the new point. Saving this projected momentum avoids an extra transport at the next step.
+```math
+\begin{aligned}
+H^\top (U^\top G) &= g_A \\
+J (GV)^\top &= g_B^\top
+\end{aligned}
+```
 
-The largest core has size $2r\times 2r$. Per pair, work scales as $O((m+n)r^2+r^3)$. Persistent geometric state contains $2(m+n)r+r^2+r$ FP32 values. Gradients, weight buffers, allocator overhead and temporary decompositions require additional memory.
+After the first update, both factors share the singular values equally. The two solves reduce to diagonal scaling.
 
-## Batched execution
+### 2. Project the gradient and add momentum
 
-Compatible pairs share buffers by shape, device, factor dtypes and singular-value floor. The live learning rate, momentum, decay, floor and first-update status determine the active partitions. This allows schedulers to replace group dictionaries and individual layers to skip a step.
+The tangent projection keeps the components that change the adapter within the fixed-rank manifold to first order.
 
-The fast path forms Gram matrices and uses shifted CholeskyQR2 with re-projection. Both the factorization status and finite diagonal are checked. When a first-pass pivot is dominated by the shift or Cholesky fails, the affected projections are recomputed by Householder QR. Checking the mask incurs a host synchronization. The optional Triton kernels fuse tall-matrix operations and reduce partial Gram products. SVDs wider than 32 columns currently run on the CPU.
+```math
+P_X(G) = UU^\top G + GVV^\top - UU^\top GVV^\top
+```
 
-Floating-point differences accumulate, especially around repeated or near-zero singular values. Comparing raw factors across different kernels can be misleading because a singular vector and its negative are both valid.
+The two products from step 1 suffice to compute this projection without allocating the dense gradient. With momentum coefficient $\beta$ and transported momentum $\widetilde M$, the update is
 
-## Initialization
+```math
+M = \beta \widetilde M + P_X(G).
+```
 
-The default factory chooses a random orthonormal left basis and the span of the existing right factor for a fresh adapter. The small nonzero singular values put the point on the fixed-rank manifold. This changes the initial model slightly.
+### 3. Compute the direction in a small matrix
 
-`loi_initialize_peft` instead uses repeated backward probes and a randomized SVD to select subspaces. It temporarily replaces trainable factors, uses CPU FP32 for the small decompositions and clears gradients. See [the LOI example](../examples/loi_initialization.py). It is intended for a fresh adapter.
+Store $M$ as three blocks. The columns of $Y_u$ are orthogonal to $U$, and those of $Y_v$ are orthogonal to $V$.
+
+```math
+M = UCV^\top + Y_u V^\top + UY_v^\top
+```
+
+Factor $Y_u = Q_u R_u$ and $Y_v = Q_v R_v$ with QR. In the extended bases $[U, Q_u]$ and $[V, Q_v]$, the entire momentum fits in one square matrix.
+
+```math
+K =
+\begin{bmatrix}
+C & R_v^\top \\
+R_u & 0
+\end{bmatrix}
+```
+
+Compute the SVD of $K$. Replace each singular value above $10^{-7}$ times the largest with one and set the rest to zero. This gives a truncated polar factor. Setting its lower-right block to zero projects it back onto the tangent space. The resulting direction $D$ stays in the same bases.
+
+### 4. Restore the rank and transport momentum
+
+With learning rate $\eta$ and weight decay $\lambda$, keep the leading $r$ singular components of the proposed update.
+
+```math
+X_{+} = \operatorname{SVD}_r\big((1-\eta\lambda)X - \eta D\big)
+```
+
+The optimizer reorthogonalizes both bases with QR and refines the spectrum with an $r \times r$ SVD. `sigma_floor` bounds the retained singular values from below. The balanced factors written back to the model are
+
+```math
+B_{+} = U_{+}\sqrt{\Sigma_{+}}, \qquad
+A_{+} = \sqrt{\Sigma_{+}}V_{+}^\top.
+```
+
+The next step starts with $\widetilde M_{+} = P_{X_{+}}(M)$. To check factorization invariance, compare the products $BA$ and transported momenta in the same coordinates. Individual singular vectors can change sign.
+
+## How Fast schedules the work
+
+Fast groups pairs by shape, device, factor dtypes and singular-value floor. Within each step it partitions active pairs by their current optimizer settings and whether they need the initial gradient conversion. Pairs missing both gradients skip the step.
+
+| LoRA rank | Polar factor and retraction | Final refinement |
+| --- | --- | --- |
+| 1–16 | GPU | GPU |
+| 17–32 | CPU, one round trip | GPU |
+| 33 and above | CPU, one round trip | CPU |
+
+For cores wider than 32 columns, Fast transfers the momentum core and spectrum together. The CPU computes both dependent SVDs and sends back only the retained vectors and values. [`svd_workers`](api.md#high-ranks-on-cuda) controls how many batches of independent cores can run concurrently. The default is one worker.
+
+**QR stability.** Shifted CholeskyQR2 reprojects the basis between passes. Fast checks the Cholesky status and diagonal. If the factorization fails or the shift dominates a first-pass pivot, the affected projections use Householder QR. One mask transfer per partition identifies these projections across all buckets.
+
+**Triton kernels.** At ranks 33–64, updates with two matrix products use 32-row tiles to reduce register pressure. For at least 1,024 rows and a padded rank of 32 or 64, each Gram program accumulates four 64-row products before writing a partial result. The second QR pass and momentum transport reuse temporary buffers.
+
+Per pair, the step costs $O((m+n)r^2 + r^3)$ operations. Persistent geometry and momentum occupy $2(m+n)r + r^2 + r$ FP32 values. [Measured peak memory](benchmarks.md#fast-memory-and-latency) also includes weights, gradients and temporary storage.

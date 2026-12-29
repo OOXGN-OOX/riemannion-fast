@@ -47,7 +47,7 @@ class AdaMuon(torch.optim.Optimizer):
                 p.add_(update.to(p.dtype), alpha=-group["lr"])
 
 
-def optimizer(method, pairs, lr=1e-4):
+def optimizer(method, pairs, lr=1e-4, *, svd_workers=1):
     params = [p for pair in pairs for p in pair]
     if method == "adamw":
         return torch.optim.AdamW(params, lr=lr, weight_decay=0, fused=True)
@@ -58,7 +58,9 @@ def optimizer(method, pairs, lr=1e-4):
         return Riemannion(groups, lr=lr, weight_decay=0)
     if method == "triton" and not _HAS_TRITON:
         raise RuntimeError("Triton is required to benchmark the Triton path")
-    return RiemannionFast(groups, lr=lr, weight_decay=0, use_triton=method == "triton")
+    return RiemannionFast(
+        groups, lr=lr, weight_decay=0, use_triton=method == "triton", svd_workers=svd_workers
+    )
 
 
 def environment(path):

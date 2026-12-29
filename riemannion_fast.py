@@ -7,7 +7,10 @@ CPU uses the reference step. SVDs wider than 32 columns run on the CPU,
 including the 2r-by-2r cores when r > 16. Numerical differences between
 the two implementations depend on conditioning and floating-point precision.
 """
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from functools import lru_cache
+import os
 
 import torch
 
@@ -30,7 +33,7 @@ if _HAS_TRITON:
         x_ptr, y_ptr, out_ptr,
         M, r, s,
         sxb, sxm, sxr, syb, sym, sys_,
-        RB: tl.constexpr, SB: tl.constexpr, BK: tl.constexpr,
+        RB: tl.constexpr, SB: tl.constexpr, BK: tl.constexpr, GROUP: tl.constexpr,
     ):
         """out[b, k_chunk] = X[b, chunk].T @ Y[b, chunk]; суммируется снаружи.
 
@@ -38,16 +41,18 @@ if _HAS_TRITON:
         pid_b = tl.program_id(0)
         pid_k = tl.program_id(1)
         nk = tl.num_programs(1)
-        offs_k = pid_k * BK + tl.arange(0, BK)
         offs_r = tl.arange(0, RB)
         offs_s = tl.arange(0, SB)
-        xm = (offs_k[:, None] < M) & (offs_r[None, :] < r)
-        ym = (offs_k[:, None] < M) & (offs_s[None, :] < s)
-        x = tl.load(x_ptr + pid_b * sxb + offs_k[:, None] * sxm + offs_r[None, :] * sxr,
-                    mask=xm, other=0.0).to(tl.float32)
-        y = tl.load(y_ptr + pid_b * syb + offs_k[:, None] * sym + offs_s[None, :] * sys_,
-                    mask=ym, other=0.0).to(tl.float32)
-        acc = tl.dot(tl.trans(x), y, input_precision="ieee")
+        acc = tl.zeros((RB, SB), dtype=tl.float32)
+        for block in range(GROUP):
+            offs_k = (pid_k * GROUP + block) * BK + tl.arange(0, BK)
+            xm = (offs_k[:, None] < M) & (offs_r[None, :] < r)
+            ym = (offs_k[:, None] < M) & (offs_s[None, :] < s)
+            x = tl.load(x_ptr + pid_b * sxb + offs_k[:, None] * sxm + offs_r[None, :] * sxr,
+                        mask=xm, other=0.0).to(tl.float32)
+            y = tl.load(y_ptr + pid_b * syb + offs_k[:, None] * sym + offs_s[None, :] * sys_,
+                        mask=ym, other=0.0).to(tl.float32)
+            acc += tl.dot(tl.trans(x), y, input_precision="ieee")
         out = out_ptr + (pid_b * nk + pid_k) * RB * SB
         tl.store(out + offs_r[:, None] * SB + offs_s[None, :], acc)
 
@@ -135,13 +140,15 @@ def _gram(X, Y, use_triton=True, out=None):
     s = Y.shape[2]
     RB, SB = _rb(r), _rb(s)
     BK = 128 if max(RB, SB) <= 16 else 64
-    nk = triton.cdiv(M, BK)
+    # Accumulate four tiles locally to cut partial-result writes on tall inputs.
+    group = 4 if 32 <= max(RB, SB) <= 64 and M >= 1024 else 1
+    nk = triton.cdiv(M, BK * group)
     part = torch.empty(b, nk, RB, SB, device=X.device, dtype=torch.float32)
     _gram_partial_kernel[(b, nk)](
         X, Y, part, M, r, s,
         X.stride(0), X.stride(1), X.stride(2),
         Y.stride(0), Y.stride(1), Y.stride(2),
-        RB=RB, SB=SB, BK=BK,
+        RB=RB, SB=SB, BK=BK, GROUP=group,
     )
     if out is not None and r == RB and s == SB:
         return torch.sum(part, dim=1, out=out)
@@ -178,7 +185,9 @@ def _fused(out, M, r, mom=None, beta=0.0, g=None, scale=None,
         t = sarg(t)
         return t.stride(0), t.stride(1), t.stride(2)
 
-    BM = 64
+    # Two FP32 dot products at rank 64 overflow the register budget of a
+    # 64-row tile on Ampere. Keep the larger tile for single products.
+    BM = 32 if m2 is not None and 32 < r <= 64 else 64
     _fused_update_kernel[(b, triton.cdiv(M, BM))](
         out, sarg(mom), sarg(g), sarg(scale), sarg(m1), sarg(s1), sarg(m2), sarg(s2),
         M, r, beta, alpha1, alpha2,
@@ -194,15 +203,73 @@ def _fused(out, M, r, mom=None, beta=0.0, g=None, scale=None,
 
 # ============================================================ batched pieces
 
-def _svd_small(K):
-    """Батчевый SVD маленьких ядер: cusolver (gesvdjBatched) быстр только при
-    n <= 32; крупнее torch падает в поматричный цикл (78 мс на (38,64,64) против
-    0.7 мс на 32x32) - тогда дешевле прогнать через CPU LAPACK (17 мс с
-    трансфером). Актуально для LoRA-рангов > 16 (ядро шага - 2r x 2r)."""
+def _validate_svd_workers(workers):
+    if type(workers) is not int or workers < 1:
+        raise ValueError("svd_workers must be a positive integer")
+
+
+@lru_cache(maxsize=2)
+def _svd_pool(pid, workers):
+    # A forked child must never submit jobs to threads owned by its parent.
+    return ThreadPoolExecutor(max_workers=workers, thread_name_prefix="riemannion-svd")
+
+
+def _map_cores(fn, cores, workers):
+    chunks = min(workers, len(cores) // 8)
+    if chunks < 2:
+        return [fn(cores)]
+    return list(_svd_pool(os.getpid(), workers).map(fn, cores.chunk(chunks)))
+
+
+def _svd_cpu_batch(K, workers):
+    """Split independent square cores across LAPACK calls in batch order."""
+    # Avoid thread setup for small batches. Keep the original SVD layout
+    # so downstream kernels see the same strides as the serial path.
+    results = _map_cores(torch.linalg.svd, K, workers)
+    if len(results) == 1:
+        return results[0]
+    u, s, vh = zip(*results)
+    return (torch.cat([x.mT for x in u]).mT, torch.cat(s),
+            torch.cat([x.mT for x in vh]).mT)
+
+
+def _svd_small(K, workers=1):
+    """Use batched CUDA SVD through size 32 and CPU LAPACK for larger cores."""
     if K.is_cuda and K.shape[-1] > 32:
-        P, S, Q = torch.linalg.svd(K.cpu())
+        P, S, Q = _svd_cpu_batch(K.cpu(), workers)
         return P.to(K.device), S.to(K.device), Q.to(K.device)
     return torch.linalg.svd(K)
+
+
+def _retract_core(K, sig, lr, wd, floor):
+    """Project the polar direction and retract in the same 2r-dimensional bases."""
+    r = sig.shape[1]
+    left, values, right = torch.linalg.svd(K)
+    left = left * (values > values[:, :1] * 1e-7).unsqueeze(1)
+    core = torch.zeros_like(K)
+    core[:, :r, :r] = (torch.diag_embed(sig * (1.0 - lr * wd))
+                       - lr * (left[:, :r] @ right[:, :, :r]))
+    core[:, r:, :r] = -lr * (left[:, r:] @ right[:, :, :r])
+    core[:, :r, r:] = -lr * (right[:, :, r:].mT @ left[:, :r].mT).mT
+    p, s, qh = torch.linalg.svd(core)
+    return p[:, :, :r], s[:, :r].clamp_min(floor), qh[:, :r]
+
+
+def _packed_retraction(K, sig, lr, wd, floor, workers):
+    """Transfer the two dependent SVDs together. Return only retained columns."""
+    b, r = sig.shape
+    packed = torch.cat((K.flatten(1), sig), dim=1).cpu()
+
+    @torch.no_grad()
+    def solve(block):
+        k = block[:, :-r].view(-1, 2 * r, 2 * r)
+        p, s, qh = _retract_core(k, block[:, -r:], lr, wd, floor)
+        return torch.cat((p.mT.flatten(1), s, qh.flatten(1)), dim=1)
+
+    blocks = _map_cores(solve, packed, workers)
+    result = (blocks[0] if len(blocks) == 1 else torch.cat(blocks)).to(K.device)
+    p, s, qh = result.split((2*r*r, r, 2*r*r), dim=1)
+    return p.view(b, r, 2*r).mT, s, qh.view(b, r, 2*r)
 
 
 def _chol_inv_lt(G, eps=1e-6, *, report_unstable=False):
@@ -297,11 +364,14 @@ class RiemannionFast(Riemannion):
     """Riemannion с батчевым CUDA-шагом; без CUDA - эталонный по-парный путь.
 
     use_triton=False оставляет батчинг, но заменяет Triton-ядра на torch-фолбэки
-    (для A/B-замеров и отладки)."""
+    (для A/B-замеров и отладки). svd_workers задаёт число параллельных
+    вызовов LAPACK для больших ядер. По умолчанию вызов один."""
 
     def __init__(self, params, lr=1e-4, momentum=0.9, weight_decay=0.00316,
                  sigma_floor=1e-8, adam_betas=(0.9, 0.999), adam_eps=1e-8,
-                 use_triton=True):
+                 use_triton=True, *, svd_workers=1):
+        _validate_svd_workers(svd_workers)
+        self.svd_workers = svd_workers
         super().__init__(params, lr=lr, momentum=momentum, weight_decay=weight_decay,
                          sigma_floor=sigma_floor, adam_betas=adam_betas, adam_eps=adam_eps)
         self.use_triton = use_triton and _HAS_TRITON
@@ -523,22 +593,25 @@ class RiemannionFast(Riemannion):
         Rfac = (L2.mT @ L1.mT) * keep.unsqueeze(-1)  # R = R2 @ R1, как в _orth_complement
         for c in ctx:
             b, m, n = c["b"], c["m"], c["n"]
-            c["Qu"] = torch.empty_like(c["Yu"])
+            # Every row tile reads all of its own input columns before storing.
+            c["Qu"] = c["Yu"]
             _fused(c["Qu"], m, r, m1=c["Yu"], s1=L2invT[c["sl"]], use_triton=ut)
-            c["Qv"] = torch.empty_like(c["Yv"])
+            c["Qv"] = c["Yv"]
             _fused(c["Qv"], n, r, m1=c["Yv"], s1=L2invT[c["slv"]], use_triton=ut)
             c["Yu"] = c["Yv"] = None  # транзиенты больше не нужны - отдать аллокатору
 
-        # Одна проверка на раздел батча. Пересчитываем только проблемные
-        # стороны пар по исходному momentum, до построения ядра Ortho.
-        if unstable.any():
+        # One host transfer for all fallback decisions. CUDA nonzero() per
+        # bucket would synchronize even for buckets with no bad projections.
+        fallback = unstable.cpu()
+        if fallback.any():
             for c in ctx:
                 for basis, tangent, output, sl in (
                     (c["U"], c["Up"], c["Qu"], c["sl"]),
                     (c["V"], c["Vp"], c["Qv"], c["slv"]),
                 ):
-                    idx = unstable[sl].nonzero().flatten()
+                    idx = fallback[sl].nonzero().flatten()
                     if idx.numel():
+                        idx = idx.to(dev, non_blocking=True)
                         q, rr = _orth_complement(tangent.index_select(0, idx),
                                                 basis.index_select(0, idx))
                         output.index_copy_(0, idx, q)
@@ -550,21 +623,11 @@ class RiemannionFast(Riemannion):
         K[:, :r, :r] = C
         K[:, :r, r:] = Rfac[P:].mT   # Rv^T
         K[:, r:, :r] = Rfac[:P]      # Ru
-        P1, S1, Q1h = _svd_small(K)
-        mask = (S1 > S1[:, :1] * 1e-7).to(S1.dtype)  # S1[0]==0 -> все False, как в эталоне
-        P1m = P1 * mask.unsqueeze(1)
-        # Q1 = Q1h^T; Q1[:r]^T = Q1h[:, :r]
-        Cd = P1m[:, :r, :] @ Q1h[:, :, :r]
-        Wd = P1m[:, r:, :] @ Q1h[:, :, :r]
-        Zd = Q1h[:, :, r:].mT @ P1m[:, :r, :].mT
-
-        # ---- ретракция: SVD ядра K2 в базисах [U, Qu] x [V, Qv] ----
-        K2 = torch.zeros(P, 2 * r, 2 * r, device=dev)
-        K2[:, :r, :r] = torch.diag_embed(sig * (1.0 - lr * wd)) - lr * Cd
-        K2[:, :r, r:] = -lr * Zd.mT
-        K2[:, r:, :r] = -lr * Wd
-        P2, S2, Q2h = _svd_small(K2)
-        sn = S2[:, :r].clamp_min(floor)
+        if K.is_cuda and 2 * r > 32:
+            P2, sn, Q2h = _packed_retraction(K, sig, lr, wd, floor, self.svd_workers)
+        else:
+            P2, sn, Q2h = _retract_core(K, sig, lr, wd, floor)
+        del K
 
         # ---- фаза C: Un/Vn + Gram для полировки ----
         for c in ctx:
@@ -585,7 +648,7 @@ class RiemannionFast(Riemannion):
         L3, L3invT, _keep3 = _chol_inv_lt(G_small)
         Lu, Lv = L3[:P], L3[P:]
         Mk = (Lu.mT * sn.unsqueeze(1)) @ Lv  # (Ru2 (.) sn) @ Rv2^T; Ru2 = Lu^T
-        Pp, Sp, Wph = _svd_small(Mk)
+        Pp, Sp, Wph = _svd_small(Mk, self.svd_workers)
         sn = Sp.clamp_min(floor)
         RotU = L3invT[:P] @ Pp
         RotV = L3invT[P:] @ Wph.mT
@@ -613,11 +676,11 @@ class RiemannionFast(Riemannion):
                    m2=Vp, s2=_gram(U, Un_f, ut), alpha2=1.0, use_triton=ut)
             c["Up"] = c["Vp"] = Up = Vp = None
             Cn = _gram(Un_f, MV, ut)
-            mUp_new = torch.empty(b, m, r, device=dev)
+            mUp_new = MV
             _fused(mUp_new, m, r, mom=MV, beta=1.0, m1=Un_f, s1=Cn, alpha1=-1.0,
                    use_triton=ut)
             del MV
-            mVp_new = torch.empty(b, n, r, device=dev)
+            mVp_new = MtU
             _fused(mVp_new, n, r, mom=MtU, beta=1.0, m1=Vn_f, s1=Cn.mT, alpha1=-1.0,
                    use_triton=ut)
             del MtU
@@ -690,8 +753,9 @@ class RiemannionFast(Riemannion):
 
 def riemannion_for_peft(model, lr=1e-4, momentum=0.9, weight_decay=0.00316,
                         init_scale=1e-6, sigma_floor=1e-8, adapter="default",
-                        seed=None, verbose=True, use_triton=True):
+                        seed=None, verbose=True, use_triton=True, *, svd_workers=1):
     """Как riemannion.riemannion_for_peft, но с батчевым RiemannionFast."""
+    _validate_svd_workers(svd_workers)
     import riemannion as _r
     base = _r.riemannion_for_peft(model, lr=lr, momentum=momentum,
                                   weight_decay=weight_decay, init_scale=init_scale,
@@ -699,7 +763,7 @@ def riemannion_for_peft(model, lr=1e-4, momentum=0.9, weight_decay=0.00316,
                                   seed=seed, verbose=verbose)
     opt = RiemannionFast(base.param_groups, lr=lr, momentum=momentum,
                          weight_decay=weight_decay, sigma_floor=sigma_floor,
-                         use_triton=use_triton)
+                         use_triton=use_triton, svd_workers=svd_workers)
     if verbose:
         mode = "triton" if (opt.use_triton and torch.cuda.is_available()) else "torch"
         print(f"RiemannionFast: батчевый шаг ({mode})")

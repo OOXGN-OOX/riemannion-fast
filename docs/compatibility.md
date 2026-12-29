@@ -22,6 +22,8 @@
 
 CUDA support is experimental. When Triton is unavailable the CUDA path uses batched PyTorch. If any LoRA factor is on CPU, Fast falls back to the reference step for the optimizer. The small SVD helper moves cores wider than 32 to the CPU, including the two largest decompositions for ranks above 16. The QR fallback also checks a mask on the host. Results depend on CPU throughput as well as GPU speed.
 
+For nearly rank-deficient gradients the polar cutoff of `1e-7` relative to the largest singular value can retain numerical noise. Both implementations use the same cutoff. Check the first updates against higher precision when working with very few supervised targets.
+
 The tests do not establish support for ROCm, Apple MPS, FSDP, ZeRO, DDP, CUDA graph capture, dynamic adapter insertion, merged adapters, DoRA or compiled optimizer steps. They do not establish bitwise equivalence across vendors, PyTorch builds or SVD implementations.
 
 ## Troubleshooting

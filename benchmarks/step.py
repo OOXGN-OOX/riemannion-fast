@@ -35,7 +35,7 @@ def shapes(profile):
     return attention + [(f, h), (f, h), (h, f)] * layers
 
 
-def measure(profile, rank, method, warmup, steps):
+def measure(profile, rank, method, warmup, steps, svd_workers=1):
     gc.collect()
     torch.cuda.empty_cache()
     torch.manual_seed(7)
@@ -51,7 +51,7 @@ def measure(profile, rank, method, warmup, steps):
         p.grad = torch.empty_like(p)
     torch.cuda.synchronize()
     base = torch.cuda.memory_allocated()
-    opt = optimizer(method, pairs)
+    opt = optimizer(method, pairs, svd_workers=svd_workers)
     samples = []
     for i in range(warmup + steps):
         for p in params:
@@ -96,9 +96,12 @@ def main():
     parser.add_argument("--ranks", nargs="+", type=int, default=[16, 8, 32, 64])
     parser.add_argument("--steps", type=int, default=10)
     parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument(
+        "--svd-workers", type=int, default=1, help="CPU SVD workers for batched and Triton paths"
+    )
     args = parser.parse_args()
-    if min(args.steps, args.warmup) < 1:
-        parser.error("Use positive steps and warmup")
+    if min(args.steps, args.warmup, args.svd_workers) < 1:
+        parser.error("Use positive steps, warmup and SVD worker count")
     args.out.mkdir(exist_ok=True, parents=True)
     with (args.out / "steps.csv").open("x", newline="", encoding="utf-8") as f:
         environment(args.out / "environment.json")
@@ -106,7 +109,8 @@ def main():
         for rank in args.ranks:
             for profile in args.profiles:
                 for method in args.methods:
-                    row = measure(profile, rank, method, args.warmup, args.steps)
+                    row = measure(profile, rank, method, args.warmup, args.steps, args.svd_workers)
+                    row["svd_workers"] = args.svd_workers if method in ("triton", "batched") else 0
                     print(profile, rank, method, row["median_ms"], row["peak_mib"], flush=True)
                     if writer is None:
                         writer = csv.DictWriter(f, fieldnames=row, lineterminator="\n")

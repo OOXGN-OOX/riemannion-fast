@@ -4,9 +4,12 @@ Synchronize factors and momentum before comparing individual steps. Compare
 B @ A and the ambient momentum because SVD signs can differ between backends.
 """
 
+import copy
+
 import pytest
 import torch
 
+import riemannion_fast as fast
 from riemannion import Riemannion, init_manifold_
 from riemannion_fast import RiemannionFast, _fused, _gram, _HAS_TRITON
 
@@ -213,6 +216,20 @@ def test_step_map_bf16():
         tol_x=1e-2,
         tol_m=5e-2,
         seed=3,
+    )
+
+
+@pytest.mark.skipif(DEV != "cuda", reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_high_rank_step_map(dtype):
+    _step_map_case(
+        shapes=((256, 192, 64), (256, 192, 64), (192, 256, 48)),
+        dtype=dtype,
+        steps=4,
+        tol_x=1e-3 if dtype == torch.float32 else 1e-2,
+        tol_m=1e-2 if dtype == torch.float32 else 5e-2,
+        seed=5,
+        lr=1e-4,
     )
 
 
@@ -528,3 +545,125 @@ def test_load_rebuilds_existing_buckets():
     o.load_state_dict(sd)
     assert o._buckets[8][0] is not old_bucket, "stale bucket"
     assert o._bucket_pair_keys(o._buckets) == set(o._live_group_map()), "bucket parameter mismatch"
+
+
+# High-rank kernels and core decompositions
+
+
+@pytest.mark.parametrize("workers", [False, 0, -2, 1.5])
+def test_invalid_worker_count_rejected_before_initialization(workers):
+    with pytest.raises(ValueError, match="svd_workers"):
+        fast.RiemannionFast([torch.nn.Parameter(torch.ones(1))], svd_workers=workers)
+    with pytest.raises(ValueError, match="svd_workers"):
+        fast.riemannion_for_peft(torch.nn.Module(), svd_workers=workers)
+
+
+@pytest.mark.parametrize("batch,width", [(7, 64), (19, 64), (25, 128)])
+def test_parallel_svd_layout_and_order(batch, width):
+    k = torch.randn(batch, width, width, generator=torch.Generator().manual_seed(7))
+    k[3].zero_()
+    k[5, 1:] = 0
+    original = k.clone()
+    serial = fast._svd_cpu_batch(k, 1)
+    parallel = fast._svd_cpu_batch(k, 3)
+    u, s, vh = parallel
+    assert [x.stride() for x in parallel] == [x.stride() for x in serial]
+    torch.testing.assert_close(s, serial[1])
+    torch.testing.assert_close((u * s.unsqueeze(-2)) @ vh, original, rtol=2e-5, atol=1e-5)
+    assert torch.equal(k, original)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not fast._HAS_TRITON, reason="CUDA and Triton required"
+)
+@pytest.mark.parametrize("rank", [48, 64])
+def test_two_product_tile_strides_and_tail(rank):
+    torch.manual_seed(rank)
+    b, m = 3, 257
+    x, y = [torch.randn(b, m, rank, device="cuda") for _ in range(2)]
+    core = torch.randn(b, 2 * rank, 2 * rank, device="cuda")
+    for mat in (core, core.mT):
+        s1, s2 = mat[:, :rank, :rank], mat[:, rank:, :rank]
+        out = torch.empty_like(x)
+        fast._fused(out, m, rank, m1=x, s1=s1, m2=y, s2=s2, use_triton=True)
+        with fast._fp32_matmul():
+            expected = x @ s1 + y @ s2
+        assert (out - expected).norm() < 1e-5 * expected.norm()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("triton", [False, True])
+def test_parallel_resume_matches_serial_cuda(triton):
+    if triton and not fast._HAS_TRITON:
+        pytest.skip("Triton required")
+    torch.manual_seed(19)
+    pairs = []
+    for _ in range(17):
+        a = torch.nn.Parameter(torch.randn(64, 144, device="cuda"))
+        b = torch.nn.Parameter(torch.zeros(192, 64, device="cuda"))
+        init_manifold_(a, b, init_scale=0.1)
+        pairs.append((a, b))
+
+    def optimizer(params, workers):
+        groups = [dict(params=[a, b], lora_pair=True) for a, b in params]
+        return fast.RiemannionFast(groups, use_triton=triton, svd_workers=workers)
+
+    serial = optimizer(pairs, 1)
+    for a, b in pairs:
+        a.grad, b.grad = torch.randn_like(a), torch.randn_like(b)
+    serial.step()
+    clones = copy.deepcopy(pairs)
+    parallel = optimizer(clones, 3)
+    parallel.load_state_dict(copy.deepcopy(serial.state_dict()))
+    for _ in range(2):
+        for (a, b), (a2, b2) in zip(pairs, clones):
+            a.grad = a2.grad = torch.randn_like(a)
+            b.grad = b2.grad = torch.randn_like(b)
+        serial.step()
+        parallel.step()
+        for (a, b), (a2, b2) in zip(pairs, clones):
+            torch.testing.assert_close(b @ a, b2 @ a2, rtol=1e-5, atol=1e-7)
+        for key in ["sigma", "mC", "mUp", "mVp"]:
+            left = [v[key] for v in serial.state_dict()["state"].values() if key in v]
+            right = [v[key] for v in parallel.state_dict()["state"].values() if key in v]
+            assert len(left) == len(right) == len(pairs)
+            torch.testing.assert_close(torch.stack(left), torch.stack(right))
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_packed_pair_preserves_retraction(workers):
+    torch.manual_seed(2)
+    b, r = 25, 32
+    k = torch.randn(b, 2 * r, 2 * r)
+    k[:, r:, r:] = 0
+    k[1] = 0
+    sig = torch.rand(b, r).sort(descending=True).values
+    args = (k, sig, 1e-3, 0.01, 1e-8)
+    expected = fast._retract_core(*args)
+    result = fast._packed_retraction(*args, workers)
+
+    def product(parts):
+        p, s, q = parts
+        return (p * s[:, None, :]) @ q
+
+    torch.testing.assert_close(result[1], expected[1])
+    torch.testing.assert_close(product(result), product(expected), atol=2e-6, rtol=1e-5)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not fast._HAS_TRITON, reason="CUDA and Triton required"
+)
+@pytest.mark.parametrize("r", [32, 48, 64])
+def test_grouped_gram_with_tail_and_output_view(r):
+    torch.manual_seed(r)
+    x = torch.randn(5, r, 1287, device="cuda", dtype=torch.bfloat16)
+    y = torch.randn(5, 1287, r, device="cuda")
+    storage = torch.full((7, r, r), -1.0, device="cuda")
+    out = storage[1:-1]
+    result = fast._gram(x.mT, y, True, out=out)
+    with fast._fp32_matmul():
+        expected = x.float() @ y
+    assert result.data_ptr() == out.data_ptr()
+    assert (out - expected).norm() < 1e-5 * expected.norm()
+    assert torch.equal(out, fast._gram(x.mT, y, True))
+    assert (storage[[0, -1]] == -1).all()
