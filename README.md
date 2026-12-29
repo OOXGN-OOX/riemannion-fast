@@ -1,4 +1,4 @@
-![Riemannion Fast — LoRA optimization in PyTorch](docs/figures/riemannion.svg)
+![Riemannion Fast — LoRA Optimizer](docs/figures/riemannion.svg)
 
 <p align="center">
   <a href="#quick-start"><strong>Quick start</strong></a> &nbsp;·&nbsp;
@@ -8,13 +8,25 @@
   <a href="docs/testing.md">Tests</a>
 </p>
 
-**Riemannion Fast** optimizes the low-rank weight update `B @ A` in a LoRA adapter. It keeps the update in compact form, batches layers with matching shapes and uses optional Triton kernels on NVIDIA GPUs.
+**Riemannion Fast** is a PyTorch optimizer for LoRA fine-tuning. It optimizes the adapter product `B @ A` directly, batches updates across layers and keeps the matrices compact throughout the step.
 
-The repository includes a readable PyTorch reference and a fast implementation with the same PEFT interface. Both keep geometry and momentum in FP32, including when you save and resume training with BF16 or FP16 adapters.
+- **PEFT integration** — create the optimizer directly from a model with a LoRA adapter.
+- **CUDA acceleration** — batch matching layers with PyTorch or fused Triton kernels.
+- **FP32 checkpoints** — preserve geometry and momentum when training with FP16 or BF16 adapters.
+
+## Qwen3.5-4B on RTX 3060
+
+With Triton enabled, Riemannion Fast processed **102.1 input tokens/s**, or **3.13×** the throughput of the Riemannion reference. The 4-bit model used 200 rank-16 LoRA pairs.
+
+![Median input tokens per second on Qwen3.5-4B. Triton 102.1, batched PyTorch 81.4, reference 32.6, fused AdamW 98.3 and AdaMuon 42.0.](benchmarks/results/rtx3060/training.png)
+
+Median of three runs. Each run timed eight 64-token steps after two warm-up steps, including forward, backward and the optimizer update.
+
+[Explore all 80 optimizer benchmarks, memory use and loss curves →](docs/benchmarks.md)
 
 ## Quick start
 
-Use **Python 3.10+** and install [PyTorch 2.6+](https://pytorch.org/get-started/locally/) for your hardware. From the repository root, install the package and fit a small matrix on CPU.
+Install [PyTorch 2.6+](https://pytorch.org/get-started/locally/) for your hardware with **Python 3.10+**. From the repository root, install the package and try the CPU example.
 
 ```bash
 python -m pip install .
@@ -23,7 +35,7 @@ python -m examples.minimal
 
 ### Train a PEFT adapter
 
-Install the integration with `python -m pip install ".[peft]"`. Attach a LoRA adapter to your model, freeze any weights you want to keep fixed and create the optimizer **before the first forward pass**.
+Install the integration with `python -m pip install ".[peft]"`. Attach a LoRA adapter to your model and create the optimizer **before the first forward pass**.
 
 ```python
 from riemannion_fast import riemannion_for_peft
@@ -38,39 +50,21 @@ for batch in dataloader:
     optimizer.step()
 ```
 
-The factory selects trainable pairs in the `default` adapter. It replaces a fresh all-zero B with a small full-rank initialization. Other trainable parameters go to AdamW. Each pair requires `2 * rank <= min(input_size, output_size)`.
+The factory selects trainable pairs in the `default` adapter and initializes a fresh zero B with a small full-rank update. Other trainable parameters use AdamW. Each pair requires `2 * rank <= min(input_size, output_size)`.
 
-[Run the complete example](examples/peft_lora.py) · [Choose an adapter or resume a run](docs/api.md)
+[Adapter selection and checkpoint resume](docs/api.md) · [Device and rank requirements](docs/compatibility.md)
 
-## RTX 3060 results
+## Execution paths
 
-On **Qwen3.5-4B**, the Triton path processed **102.1 input tokens/s** in a short training run, compared with **32.6** for the reference and **98.3** for fused AdamW. These are medians over three seeds with 200 rank-16 LoRA pairs on a 4-bit base model.
-
-![Qwen3.5-4B training throughput on an RTX 3060](benchmarks/results/rtx3060/training.png)
-
-Each run used two warm-up steps and eight timed steps of 64 tokens. The Triton and AdamW ranges overlap. AdamW had the lowest final loss on the generated arithmetic text. These short runs measure throughput and do not establish which optimizer trains a better model.
-
-### How much time does the optimizer take?
-
-In a separate test with generated gradients and rank-16 BF16 adapters, the Triton step took **37–95 ms** across four projection profiles. Fused AdamW had the lowest step time. At rank 64, batched PyTorch beat Triton on all four profiles.
-
-[All 80 measurements, peak memory and regression curves →](docs/benchmarks.md)
-
-## Choose an implementation
-
-| Path | How to select it | Best starting point for |
-| --- | --- | --- |
-| [Reference](riemannion.py) | Import from `riemannion` | CPU or inspecting one pair at a time |
-| [Batched PyTorch](riemannion_fast.py) | Import from `riemannion_fast` and set `use_triton=False` | CUDA without Triton or higher ranks |
-| [Triton](riemannion_fast.py) | Use the fast factory on CUDA with Triton installed | Many layers with matching shapes at small ranks |
-
-CUDA support is experimental. Fast uses the reference step on CPU. On CUDA it falls back to batched PyTorch when Triton is unavailable. At ranks above 16, the largest SVDs run on the CPU and introduce transfers.
-
-[Supported configurations](docs/compatibility.md) · [Math and numerical choices](docs/algorithm.md)
+| Path | How to select it |
+| --- | --- |
+| [Triton](riemannion_fast.py) | Use the fast factory on CUDA with Triton installed |
+| [Batched PyTorch](riemannion_fast.py) | Set `use_triton=False` on CUDA, or run without Triton |
+| [Reference](riemannion.py) | Import from `riemannion` or use the fast factory on CPU |
 
 ## Offline examples
 
-The PEFT examples create a tiny model locally. Run them from the checkout with the `peft` extra installed.
+The PEFT examples build a tiny model locally. Run them from the checkout with the `peft` extra installed.
 
 | Task | Command |
 | --- | --- |
@@ -79,10 +73,10 @@ The PEFT examples create a tiny model locally. Run them from the checkout with t
 | Verify the first step after resume | `python -m examples.checkpoint_resume` |
 | Resume Trainer with a scheduler and accumulation | `python -m examples.transformers_trainer` |
 
-## Credits and citation
+## Credits
 
-**Method.** Vladimir Bogachev, Vladimir Aletov, Alexander Molozhavenko, Denis Bobkov, Vera Soboleva, Aibek Alanov and Maxim Rakhuba introduced Riemannion and its gradient-informed initialization in [*LoRA meets Riemannion*](https://arxiv.org/abs/2507.12142).
+**Method** · [*LoRA meets Riemannion*](https://arxiv.org/abs/2507.12142) by Vladimir Bogachev, Vladimir Aletov, Alexander Molozhavenko, Denis Bobkov, Vera Soboleva, Aibek Alanov and Maxim Rakhuba.
 
-**Software.** [OOXGN-OOX](https://github.com/OOXGN-OOX) developed this independent PyTorch implementation, including batched updates and Triton kernels. For research use, please cite [the paper](https://doi.org/10.48550/arXiv.2507.12142) and [the software](CITATION.cff).
+**Implementation** · [OOXGN-OOX](https://github.com/OOXGN-OOX) — PyTorch reference, batched updates and Triton kernels.
 
-[MIT license](LICENSE) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/OOXGN-OOX/riemannion-fast/issues)
+[MIT-0 license](LICENSE) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/OOXGN-OOX/riemannion-fast/issues)

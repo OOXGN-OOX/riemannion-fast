@@ -18,6 +18,8 @@ The measurements used one NVIDIA GeForce RTX 3060 (12 GB) under WSL2, an Intel C
 | Batched PyTorch | 81.4 | 4,118 | 1.2934 | 1.1746 |
 | Fast · Triton | 102.1 | 4,118 | 1.2934 | 1.1763 |
 
+The Triton path processed 3.13 times as many tokens per second as the reference. The throughput ranges for Triton and fused AdamW overlap. Fused AdamW had the lowest mean final loss on the generated arithmetic text.
+
 Throughput is the median of three runs. Each run divides 512 input tokens by the total time for eight training steps. Memory is the highest peak across the runs. Loss is the mean cross-entropy over three independently seeded evaluation streams before training and after ten updates, including two warm-up updates.
 
 - **Model.** The text model from [unsloth/Qwen3.5-4B](https://huggingface.co/unsloth/Qwen3.5-4B) loads with NF4 double quantization and BF16 compute. PEFT adds 200 FP32 LoRA pairs, rank 16, alpha 16, dropout zero. All methods start from the same balanced factors for each seed.

@@ -1,12 +1,12 @@
 cff-version: 1.2.0
 type: software
 title: Riemannion Fast
-message: "Please cite this software for the implementation and Bogachev et al. for the Riemannion method."
+message: "Software by OOXGN-OOX. Riemannion method by Bogachev et al."
 authors:
   - name: OOXGN-OOX
     website: https://github.com/OOXGN-OOX
 version: 0.1.0
-license: MIT
+license: MIT-0
 repository-code: https://github.com/OOXGN-OOX/riemannion-fast
 references:
   - type: article
