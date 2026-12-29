@@ -1,53 +1,88 @@
-# Riemannion Fast
+![Riemannion Fast — LoRA optimization in PyTorch](docs/figures/riemannion.svg)
 
-A PyTorch implementation of Riemannion for LoRA fine-tuning, with a second implementation that batches updates across layers and uses optional Triton kernels on CUDA.
+<p align="center">
+  <a href="#quick-start"><strong>Quick start</strong></a> &nbsp;·&nbsp;
+  <a href="docs/api.md">API</a> &nbsp;·&nbsp;
+  <a href="docs/algorithm.md">How it works</a> &nbsp;·&nbsp;
+  <a href="docs/benchmarks.md">Benchmarks</a> &nbsp;·&nbsp;
+  <a href="docs/testing.md">Tests</a>
+</p>
 
-The optimization method is due to Vladimir Bogachev, Vladimir Aletov, Alexander Molozhavenko, Denis Bobkov, Vera Soboleva, Aibek Alanov and Maxim Rakhuba. See [LoRA meets Riemannion: Muon Optimizer for Parametrization-independent Low-Rank Adapters](https://arxiv.org/abs/2507.12142). This repository is an independent implementation. The main engineering contribution here is the batched optimizer step in [riemannion_fast.py](riemannion_fast.py).
+**Riemannion Fast** optimizes the low-rank weight update `B @ A` in a LoRA adapter. It keeps the update in compact form, batches layers with matching shapes and uses optional Triton kernels on NVIDIA GPUs.
 
-## What changes in the fast version?
+The repository includes a readable PyTorch reference and a fast implementation with the same PEFT interface. Both keep geometry and momentum in FP32, including when you save and resume training with BF16 or FP16 adapters.
 
-The reference implementation updates one pair of LoRA factors at a time. Both versions operate on a fixed-rank update `B @ A` using compact factors, so the optimizer can avoid constructing the dense weight update.
+## Quick start
 
-| Operation | Reference | Fast |
-| --- | --- | --- |
-| Scheduling | One LoRA pair per step of the inner loop | Group compatible layers by shape, rank and optimizer settings |
-| Orthogonalization | Reduced QR with re-projection | Shifted CholeskyQR2 with re-projection |
-| Small matrix decompositions | Per pair | Batched across compatible layers |
-| Tall, narrow matrix products and updates | PyTorch operations | Optional Triton kernels for Gram products and fused updates |
-
-The two implementations can differ numerically. Compare the reconstructed adapters and training loss when evaluating changes. Individual factors can differ even when their products agree.
-
-## Run the built-in checks
-
-Install [PyTorch](https://pytorch.org/get-started/locally/) for your hardware. Run both commands from the repository root in an environment with PyTorch installed.
+Use **Python 3.10+** and install [PyTorch 2.6+](https://pytorch.org/get-started/locally/) for your hardware. From the repository root, install the package and fit a small matrix on CPU.
 
 ```bash
-python riemannion.py
-python riemannion_fast.py
+python -m pip install .
+python -m examples.minimal
 ```
 
-The first script checks a synthetic low-rank problem, including convergence, rank, factorization invariance and gradient-informed initialization (LOI). The second runs a CPU smoke test. Both use synthetic tensors and require no model download. Neither measures CUDA performance.
+### Train a PEFT adapter
 
-## Use with PEFT
-
-Attach a trainable LoRA adapter to your model first. This example assumes a single device, an adapter called `default`, and a batch that produces a scalar loss. Freeze any parameters you want to keep fixed before constructing the optimizer.
+Install the integration with `python -m pip install ".[peft]"`. Attach a LoRA adapter to your model, freeze any weights you want to keep fixed and create the optimizer **before the first forward pass**.
 
 ```python
 from riemannion_fast import riemannion_for_peft
 
-optimizer = riemannion_for_peft(model, adapter="default", lr=1e-4, seed=7)
+optimizer = riemannion_for_peft(model, lr=1e-4, seed=7)
 model.train()
-optimizer.zero_grad(set_to_none=True)
-loss = model(**batch).loss
-loss.backward()
-optimizer.step()
+
+for batch in dataloader:
+    optimizer.zero_grad(set_to_none=True)
+    loss = model(**batch).loss
+    loss.backward()
+    optimizer.step()
 ```
 
-The factory initializes zero B factors in place with a small, nonzero fixed-rank update. Other trainable parameters use an AdamW step. To use the reference version, import the same factory from `riemannion`.
+The factory selects trainable pairs in the `default` adapter. It replaces a fresh all-zero B with a small full-rank initialization. Other trainable parameters go to AdamW. Each pair requires `2 * rank <= min(input_size, output_size)`.
 
-## Execution details
+[Run the complete example](examples/peft_lora.py) · [Choose an adapter or resume a run](docs/api.md)
 
-- CPU uses the reference step. On CUDA, pass `use_triton=False` to keep batching and use PyTorch operations. The same batched fallback applies when Triton is unavailable.
-- The optimizer uses FP32 for the geometric calculations. It casts the updated factors back to the parameter dtype.
-- The current SVD helper moves matrices wider than 32 columns to the CPU. This affects the two 2r-by-2r decompositions at ranks above 16 and introduces transfers and synchronization.
-- The CUDA path is experimental. This repository makes no end-to-end speedup claim. ROCm compatibility has not been verified.
+## RTX 3060 results
+
+On **Qwen3.5-4B**, the Triton path processed **102.1 input tokens/s** in a short training run, compared with **32.6** for the reference and **98.3** for fused AdamW. These are medians over three seeds with 200 rank-16 LoRA pairs on a 4-bit base model.
+
+![Qwen3.5-4B training throughput on an RTX 3060](benchmarks/results/rtx3060/training.png)
+
+Each run used two warm-up steps and eight timed steps of 64 tokens. The Triton and AdamW ranges overlap. AdamW had the lowest final loss on the generated arithmetic text. These short runs measure throughput and do not establish which optimizer trains a better model.
+
+### How much time does the optimizer take?
+
+In a separate test with generated gradients and rank-16 BF16 adapters, the Triton step took **37–95 ms** across four projection profiles. Fused AdamW had the lowest step time. At rank 64, batched PyTorch beat Triton on all four profiles.
+
+[All 80 measurements, peak memory and regression curves →](docs/benchmarks.md)
+
+## Choose an implementation
+
+| Path | How to select it | Best starting point for |
+| --- | --- | --- |
+| [Reference](riemannion.py) | Import from `riemannion` | CPU or inspecting one pair at a time |
+| [Batched PyTorch](riemannion_fast.py) | Import from `riemannion_fast` and set `use_triton=False` | CUDA without Triton or higher ranks |
+| [Triton](riemannion_fast.py) | Use the fast factory on CUDA with Triton installed | Many layers with matching shapes at small ranks |
+
+CUDA support is experimental. Fast uses the reference step on CPU. On CUDA it falls back to batched PyTorch when Triton is unavailable. At ranks above 16, the largest SVDs run on the CPU and introduce transfers.
+
+[Supported configurations](docs/compatibility.md) · [Math and numerical choices](docs/algorithm.md)
+
+## Offline examples
+
+The PEFT examples create a tiny model locally. Run them from the checkout with the `peft` extra installed.
+
+| Task | Command |
+| --- | --- |
+| Fit a LoRA adapter | `python -m examples.peft_lora` |
+| Initialize from a loss batch | `python -m examples.loi_initialization` |
+| Verify the first step after resume | `python -m examples.checkpoint_resume` |
+| Resume Trainer with a scheduler and accumulation | `python -m examples.transformers_trainer` |
+
+## Credits and citation
+
+**Method.** Vladimir Bogachev, Vladimir Aletov, Alexander Molozhavenko, Denis Bobkov, Vera Soboleva, Aibek Alanov and Maxim Rakhuba introduced Riemannion and its gradient-informed initialization in [*LoRA meets Riemannion*](https://arxiv.org/abs/2507.12142).
+
+**Software.** [OOXGN-OOX](https://github.com/OOXGN-OOX) developed this independent PyTorch implementation, including batched updates and Triton kernels. For research use, please cite [the paper](https://doi.org/10.48550/arXiv.2507.12142) and [the software](CITATION.cff).
+
+[MIT license](LICENSE) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/OOXGN-OOX/riemannion-fast/issues)

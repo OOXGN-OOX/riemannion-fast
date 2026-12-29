@@ -47,6 +47,8 @@ jobs:
         if: matrix.extras == 'test,peft'
         run: |
           python -m examples.peft_lora
+          python -m examples.loi_initialization
+          python -m examples.checkpoint_resume
           python -m examples.transformers_trainer
 
   build:
@@ -72,7 +74,10 @@ jobs:
           python -I examples/minimal.py
           python -I -m pytest --import-mode=importlib -q tests/test_math.py tests/test_riemannion.py
       - name: Record checksums
-        run: cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum *.whl *.tar.gz > SHA256SUMS
+          sha256sum --check SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: riemannion-fast-${{ github.sha }}

@@ -83,19 +83,39 @@ def test_rank_one_batch(cls):
             raise AssertionError("non-finite weights")
 
 
-@pytest.mark.parametrize("cls", [ref.Riemannion, BatchedCPU])
-def test_first_step_against_dense_fp64(cls):
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "reference",
+        "batched_cpu",
+        pytest.param(
+            "batched_cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
+        ),
+        pytest.param(
+            "triton",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available() or not fast._HAS_TRITON,
+                reason="CUDA and Triton required",
+            ),
+        ),
+    ],
+)
+def test_first_step_against_dense_fp64(backend):
+    device = "cuda" if backend in ("batched_cuda", "triton") else "cpu"
     for seed in range(100):
         torch.manual_seed(seed)
-        layer = Layer()
-        opt = ref.riemannion_for_peft(layer, seed=seed, verbose=False, lr=1e-4, weight_decay=0)
+        layer = Layer().to(device)
+        factory = fast.riemannion_for_peft if device == "cuda" else ref.riemannion_for_peft
+        kwargs = {"use_triton": backend == "triton"} if device == "cuda" else {}
+        opt = factory(layer, seed=seed, verbose=False, lr=1e-4, weight_decay=0, **kwargs)
         a = layer.lora_A["default"].weight
         b = layer.lora_B["default"].weight
         target = torch.randn(64, 48)
-        x = (b.detach() @ a.detach()).double()
-        if cls is BatchedCPU:
-            opt = cls(opt.param_groups, use_triton=False)
-        result = step((a, b, opt), target).double()
+        x = (b.detach() @ a.detach()).cpu().double()
+        if backend == "batched_cpu":
+            opt = BatchedCPU(opt.param_groups, use_triton=False)
+        result = step((a, b, opt), target.to(device)).cpu().double()
         expected = dense_first_step(x, target.double(), 16, 1e-4)
         assert (result - target).norm() < (x - target).norm(), seed
         assert (result - expected).norm() <= 0.01 * expected.norm(), seed
