@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+type: software
+title: Riemannion Fast
+message: "Please cite this software for the implementation and Bogachev et al. for the Riemannion method."
+authors:
+  - name: OOXGN-OOX
+    website: https://github.com/OOXGN-OOX
+version: 0.1.0
+license: MIT
+repository-code: https://github.com/OOXGN-OOX/riemannion-fast
+references:
+  - type: article
+    title: "LoRA meets Riemannion: Muon Optimizer for Parametrization-independent Low-Rank Adapters"
+    year: 2025
+    doi: 10.48550/arXiv.2507.12142
+    authors:
+      - {given-names: Vladimir, family-names: Bogachev}
+      - {given-names: Vladimir, family-names: Aletov}
+      - {given-names: Alexander, family-names: Molozhavenko}
+      - {given-names: Denis, family-names: Bobkov}
+      - {given-names: Vera, family-names: Soboleva}
+      - {given-names: Aibek, family-names: Alanov}
+      - {given-names: Maxim, family-names: Rakhuba}

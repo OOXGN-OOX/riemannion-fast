@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "riemannion-fast"
+version = "0.1.0"
+description = "Riemannion for LoRA in PyTorch with batched updates and optional Triton kernels"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "OOXGN-OOX"}]
+keywords = ["lora", "peft", "pytorch", "riemannian-optimization", "triton"]
+dependencies = ["torch>=2.6"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "numpy>=1.26"]
+peft = ["peft>=0.18,<0.19", "transformers>=5.2,<5.3", "accelerate>=1.12,<2"]
+plots = ["matplotlib>=3.8"]
+
+[project.urls]
+Repository = "https://github.com/OOXGN-OOX/riemannion-fast"
+Issues = "https://github.com/OOXGN-OOX/riemannion-fast/issues"
+
+[tool.setuptools]
+py-modules = ["riemannion", "riemannion_fast"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["integration: tests requiring PEFT and Transformers"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
