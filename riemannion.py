@@ -37,9 +37,32 @@ LR-клиппинг трейнера (глобальный clip_grad_norm) ге�
 1D и прочие не-LoRA параметры (если попадут в обучение) идут через обычный AdamW.
 """
 import math
+from contextlib import contextmanager
 
 import torch
 from torch.optim.optimizer import Optimizer
+
+
+@contextmanager
+def _geometry_fp32():
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision('highest')
+    try:
+        yield
+    finally:
+        torch.set_float32_matmul_precision(previous)
+
+
+def _balanced_grads(A, B, U, sigma, V, gA, gB):
+    """Перенос градиентов исходных факторов в сбалансированный базис SVD.
+
+    B = U H, A = K Vᵀ. Решаем Hᵀ (Uᵀ G) = gA и K (G V)ᵀ = gBᵀ
+    сразу для одной пары или батча, без построения полной матрицы G.
+    """
+    sq = sigma.sqrt()
+    UtG = torch.linalg.solve(B.float().mT @ U, gA.float())
+    GV = torch.linalg.solve(A.float() @ V, gB.float().mT).mT
+    return sq.unsqueeze(-1) * UtG, GV * sq.unsqueeze(-2)
 
 
 def _qr(x):
@@ -52,9 +75,9 @@ def _orth_complement(Y, U):
     Двойная проекция ("twice is enough"): при почти нулевых столбцах Y обычный QR
     возвращает произвольный базис, не ортогональный U, и точка теряет
     ортонормированность - повторная очистка убирает дрейф."""
-    Y = Y - U @ (U.T @ Y)
+    Y = Y - U @ (U.mT @ Y)
     Q, R = _qr(Y)
-    Q = Q - U @ (U.T @ Q)
+    Q = Q - U @ (U.mT @ Q)
     Q, R2 = _qr(Q)
     return Q, R2 @ R
 
@@ -182,6 +205,29 @@ class Riemannion(Optimizer):
                         sigma_floor=sigma_floor, adam_betas=adam_betas,
                         adam_eps=adam_eps, lora_pair=False)
         super().__init__(params, defaults)
+        for group in self.param_groups:
+            if group['weight_decay'] < 0 or group['sigma_floor'] <= 0:
+                raise ValueError('Invalid weight decay or singular-value floor')
+            if group.get('lora_pair'):
+                if len(group['params']) != 2:
+                    raise ValueError('LoRA group must contain exactly [A, B]')
+                A, B = group['params']
+                if A.device != B.device:
+                    raise ValueError('Both LoRA factors must be on the same device')
+                if (A.ndim != 2 or B.ndim != 2 or A.shape[0] != B.shape[1]
+                        or min(A.shape[1], B.shape[0]) < 2 * A.shape[0]):
+                    raise ValueError('Riemannion requires LoRA rank <= half the input/output size')
+
+    def load_state_dict(self, state_dict):
+        # torch Optimizer otherwise casts floating states to the parameter dtype,
+        # destroying FP32 geometry/master weights when parameters are BF16.
+        saved_ids = [i for g in state_dict['param_groups'] for i in g['params']]
+        parameters = [p for g in self.param_groups for p in g['params']]
+        super().load_state_dict(state_dict)
+        for saved_id, parameter in zip(saved_ids, parameters):
+            for key, value in state_dict['state'].get(saved_id, {}).items():
+                if isinstance(value, torch.Tensor) and value.is_floating_point():
+                    self.state[parameter][key] = value.to(device=parameter.device, dtype=torch.float32, copy=True)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -193,7 +239,8 @@ class Riemannion(Optimizer):
         for group in self.param_groups:
             if group.get("lora_pair"):
                 wA, wB = group["params"]
-                self._pair_step(group, wA, wB)
+                with _geometry_fp32():
+                    self._pair_step(group, wA, wB)
             else:
                 for p in group["params"]:
                     if p.grad is not None:
@@ -222,8 +269,10 @@ class Riemannion(Optimizer):
             state["mC"] = torch.zeros(r, r, device=dev)
             state["mUp"] = torch.zeros(m, r, device=dev)
             state["mVp"] = torch.zeros(n, r, device=dev)
-        state["step"] += 1
         U, sigma, V = state["U"], state["sigma"], state["V"]
+        if state["step"] == 0:
+            gA, gB = _balanced_grads(A, B, U, sigma, V, gA, gB)
+        state["step"] += 1
 
         # --- 1. риманов градиент из факторных градиентов ---
         # При B = U diag(sqrt(s)), A = diag(sqrt(s)) V^T автоград даёт
@@ -305,16 +354,20 @@ class Riemannion(Optimizer):
             state["step"] = 0
             state["m"] = torch.zeros_like(p, dtype=torch.float32)
             state["v"] = torch.zeros_like(p, dtype=torch.float32)
+        if p.dtype != torch.float32 and 'master' not in state:
+            state['master'] = p.detach().float().clone()
         state["step"] += 1
         t = state["step"]
         g = p.grad.float()
         state["m"].mul_(b1).add_(g, alpha=1 - b1)
         state["v"].mul_(b2).addcmul_(g, g, value=1 - b2)
-        m_hat = state["m"] / (1 - b1 ** t)
-        v_hat = state["v"] / (1 - b2 ** t)
+        value = state.get('master', p)
         if wd != 0.0:
-            p.add_(p, alpha=-lr * wd)
-        p.add_((m_hat / (v_hat.sqrt() + eps)).to(p.dtype), alpha=-lr)
+            value.mul_(1 - lr * wd)
+        denominator = state['v'].sqrt().div_(math.sqrt(1 - b2**t)).add_(eps)
+        value.addcdiv_(state['m'], denominator, value=-lr / (1 - b1**t))
+        if value is not p:
+            p.copy_(value)
 
 
 # ---------------------------------------------------------------------- peft
@@ -413,7 +466,7 @@ if __name__ == "__main__":
     def run(A, B, steps=400, lr0=0.03):
         opt = Riemannion([{"params": [A, B], "lora_pair": True}],
                          lr=lr0, momentum=0.9, weight_decay=0.0)
-        losses = []
+        losses, trajectory = [], {}
         for t in range(steps):
             # линейный decay: у Muon-шага фиксированная спектральная норма,
             # без затухания lr он осциллирует вокруг минимума
@@ -422,8 +475,10 @@ if __name__ == "__main__":
             loss = 0.5 * ((s * B @ A - T) ** 2).mean()
             loss.backward()
             opt.step()
+            if t + 1 in (1, 10, 100, steps):
+                trajectory[t + 1] = B.detach() @ A.detach()
             losses.append(float(loss.detach()))
-        return losses, opt
+        return losses, opt, trajectory
 
     # недостижимый минимум: лучшее приближение T матрицей ранга r (Эккарт-Янг)
     Ut, St, Vth = torch.linalg.svd(T)
@@ -431,7 +486,7 @@ if __name__ == "__main__":
     loss_star = float(0.5 * ((T_r - T) ** 2).mean())
 
     A1, B1 = make_pair()
-    losses, opt = run(A1, B1)
+    losses, opt, trajectory = run(A1, B1)
     assert losses[-1] < loss_star * 1.10 + 1e-8, (
         f"не сошлись к rank-{r} оптимуму: {losses[-1]:.6f} vs L*={loss_star:.6f}")
 
@@ -447,10 +502,10 @@ if __name__ == "__main__":
     # gauge invariance: другая факторизация той же начальной X -> та же траектория X
     S = torch.tensor([[2.0, 0.3, 0, 0], [0, 0.5, 0, 0], [0, 0, 1.7, -0.2], [0, 0, 0, 0.8]])
     A2, B2 = make_pair(gauge=S)
-    losses2, _ = run(A2, B2)
-    X1, X2 = (B1 @ A1).detach(), (B2 @ A2).detach()
-    rel = float((X1 - X2).norm() / X1.norm())
-    assert rel < 1e-3, f"нарушена инвариантность к факторизации: rel={rel:.2e}"
+    _, _, other = run(A2, B2)
+    for step, X1 in trajectory.items():
+        rel = float((X1 - other[step]).norm() / X1.norm())
+        assert rel < 1e-3, f"нарушена инвариантность на шаге {step}: rel={rel:.2e}"
 
     print(f"OK: loss {losses[0]:.4f} -> {losses[-1]:.6f} (оптимум ранга {r}: {loss_star:.6f}), "
           f"ранг сохранён, тангенциальность {tangency:.1e}, gauge-инвариантность rel={rel:.1e}")

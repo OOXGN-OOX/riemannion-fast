@@ -7,11 +7,11 @@ CPU uses the reference step. SVDs wider than 32 columns run on the CPU,
 including the 2r-by-2r cores when r > 16. Numerical differences between
 the two implementations depend on conditioning and floating-point precision.
 """
-import math
+from contextlib import nullcontext
 
 import torch
 
-from riemannion import Riemannion, _factor_point
+from riemannion import Riemannion, _balanced_grads, _factor_point, _orth_complement
 
 try:
     import triton
@@ -205,12 +205,12 @@ def _svd_small(K):
     return torch.linalg.svd(K)
 
 
-def _chol_inv_lt(G, eps=1e-6):
+def _chol_inv_lt(G, eps=1e-6, *, report_unstable=False):
     """(L, L^-T, keep) батчевого Cholesky G со сдвигом.
 
     Сдвиг портит только ортонормированность Q (чинится вторым проходом), но не
     тождество Q R = Y. cholesky_ex без check_errors - нет GPU->CPU sync; если
-    fp32-округление всё же сделало G+shift неопределённой (NaN в факторе),
+    fp32-округление всё же сделало G+shift неопределённой (info != 0),
     branchless-фолбэк заменяет L на диагональный (колоночная нормировка Y -
     второй проход доортонормирует). keep - маска живых столбцов: у Householder-QR
     ранго-дефицитные направления дают чистые нули в R, у CholeskyQR со сдвигом -
@@ -222,11 +222,18 @@ def _chol_inv_lt(G, eps=1e-6):
     dmax = d.max(-1, keepdim=True).values
     keep = d > dmax * 1e-12
     shift = (dmax * eps + 1e-30).unsqueeze(-1)
-    L = torch.linalg.cholesky_ex(G + shift * eye).L
-    bad = ~torch.isfinite(L.diagonal(dim1=-2, dim2=-1)).all(-1)
+    L, info = torch.linalg.cholesky_ex(G + shift * eye)
+    bad = (info != 0) | ~torch.isfinite(L.diagonal(dim1=-2, dim2=-1)).all(-1)
     L = torch.where(bad[:, None, None], torch.diag_embed((d + shift.squeeze(-1)).sqrt()), L)
     Linv = torch.linalg.solve_triangular(L, eye.expand_as(L).contiguous(), upper=False)
-    return L, Linv.mT.contiguous(), keep
+    result = L, Linv.mT.contiguous(), keep
+    if report_unstable:
+        # Если поворот задаётся в основном сдвигом, R может передать в
+        # полярный фактор ложное сингулярное направление. Нулевой Y безопасен.
+        pivot = L.diagonal(dim1=-2, dim2=-1).square().amin(-1)
+        unstable = bad | ((dmax[:, 0] > 0) & (pivot <= 2 * shift[:, 0, 0]))
+        return (*result, unstable)
+    return result
 
 
 class _fp32_matmul:
@@ -267,16 +274,21 @@ class _Bucket:
         self.mUp = torch.zeros(b, m, r, device=device)
         self.mVp = torch.zeros(b, n, r, device=device)
         self.mC = torch.zeros(b, r, r, device=device)
-        # буферы для стека градиентов (dtype параметров)
-        dt = pairs[0][0].dtype
-        self.stackA = torch.zeros(b, r, n, device=device, dtype=dt)
-        self.stackB = torch.zeros(b, m, r, device=device, dtype=dt)
+        # Обычный шаг не требует копии всех градиентов в FP32.
+        self.stackA = torch.empty(b, r, n, device=device, dtype=pairs[0][0].dtype)
+        self.stackB = torch.empty(b, m, r, device=device, dtype=pairs[0][1].dtype)
         self.viewsA = [self.stackA[i] for i in range(b)]
         self.viewsB = [self.stackB[i] for i in range(b)]
         self.step = [0] * b
 
-    def init_states(self, floor):
+    def init_states(self, floor, states):
         for i, (A, B) in enumerate(self.pairs):
+            st = states.get(B)
+            if st and "U" in st:
+                for name in ("U", "V", "sigma", "mC", "mUp", "mVp"):
+                    getattr(self, name)[i].copy_(st[name])
+                self.step[i] = int(st["step"])
+                continue
             U, s, V = _factor_point(B.detach().float(), A.detach().float(), floor)
             self.U[i], self.sigma[i], self.V[i] = U, s, V
 
@@ -303,17 +315,19 @@ class RiemannionFast(Riemannion):
                 A, B = group["params"]
                 yield A, B, group
 
+    @torch.no_grad()
     def _build_buckets(self):
         shapes = {}
         for A, B, group in self._lora_groups():
             m, r = B.shape
             n = A.shape[1]
             floor = float(group["sigma_floor"])
-            shapes.setdefault((m, n, r, floor), []).append((A, B))
+            key = (m, n, r, floor, B.device, A.dtype, B.dtype)
+            shapes.setdefault(key, []).append((A, B))
         self._buckets = {}
-        for (m, n, r, floor), pairs in sorted(shapes.items()):
-            bk = _Bucket(m, n, r, pairs, pairs[0][1].device)
-            bk.init_states(floor)
+        for (m, n, r, floor, device, _, _), pairs in shapes.items():
+            bk = _Bucket(m, n, r, pairs, device)
+            bk.init_states(floor, self.state)
             self._buckets.setdefault(r, []).append(bk)
 
     def _can_batch(self):
@@ -368,6 +382,10 @@ class RiemannionFast(Riemannion):
                 )
             for r, buckets in self._buckets.items():
                 self._step_r_group(r, buckets, live_groups)
+        # A checkpoint exposes views through self.state. Full-bucket updates replace
+        # tensors, so rebind those views or they retain the pre-step GPU buffers.
+        if any('U' in state for state in self.state.values()):
+            self._export_states()
         for group in self.param_groups:
             if not group.get("lora_pair"):
                 for p in group["params"]:
@@ -375,6 +393,7 @@ class RiemannionFast(Riemannion):
                         self._adamw_step(group, p)
         return loss
 
+    @torch.no_grad()
     def _step_r_group(self, r, buckets, live_groups=None):
         if live_groups is None:
             live_groups = self._live_group_map()
@@ -392,17 +411,19 @@ class RiemannionFast(Riemannion):
                     float(group["weight_decay"]),
                     float(group["sigma_floor"]),
                 )
-                partitions.setdefault(signature, {}).setdefault(bk, []).append(i)
+                key = (bk.U.device, signature, bk.step[i] == 0)
+                partitions.setdefault(key, {}).setdefault(bk, []).append(i)
 
-        for hyperparams, bucket_acts in partitions.items():
+        for (device, hyperparams, first_step), bucket_acts in partitions.items():
             work = []  # (bucket, idx | None, act_pairs)
             for bk, act in bucket_acts.items():
                 idx = None if len(act) == len(bk.pairs) else \
                     torch.tensor(act, device=bk.U.device)
                 work.append((bk, idx, act))
-            self._step_r_partition(r, work, hyperparams)
+            with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
+                self._step_r_partition(r, work, hyperparams, first_step)
 
-    def _step_r_partition(self, r, work, hyperparams):
+    def _step_r_partition(self, r, work, hyperparams, first_step):
         if not work:
             return
         dev = work[0][0].U.device
@@ -432,7 +453,7 @@ class RiemannionFast(Riemannion):
 
             # стек градиентов (foreach - несколько мультитензорных запусков)
             srcA, dstA, srcB, dstB = [], [], [], []
-            for j, i in enumerate(act):
+            for i in act:
                 A, B = bk.pairs[i]
                 (srcA.append(A.grad) if A.grad is not None else bk.stackA[i].zero_())
                 if A.grad is not None:
@@ -446,6 +467,12 @@ class RiemannionFast(Riemannion):
                 torch._foreach_copy_(dstB, srcB)
             gA = bk.stackA if idx is None else bk.stackA.index_select(0, idx)
             gB = bk.stackB if idx is None else bk.stackB.index_select(0, idx)
+            if first_step:
+                # Смена базиса нужна при первой активности каждой пары, даже
+                # если остальные пары уже обновлялись до загрузки чекпоинта.
+                A = torch.stack([bk.pairs[i][0] for i in act])
+                B = torch.stack([bk.pairs[i][1] for i in act])
+                gA, gB = _balanced_grads(A, B, U, sigma0, V, gA, gB)
 
             inv_sq = sigma0.clamp_min(floor).rsqrt()  # (b, r)
             # Cg = (inv_sq (.) gA) @ V = inv_sq (.) (gA @ V); ядра кастят bf16 на лету
@@ -473,7 +500,7 @@ class RiemannionFast(Riemannion):
             p0 += b
 
         # ---- CholeskyQR2: глобальный Cholesky, per-bucket применение ----
-        L1, L1invT, keep1 = _chol_inv_lt(G_small)
+        L1, L1invT, keep1, unstable = _chol_inv_lt(G_small, report_unstable=True)
         for c in ctx:
             b, m, n = c["b"], c["m"], c["n"]
             Q = torch.empty_like(c["Yu"])
@@ -501,6 +528,21 @@ class RiemannionFast(Riemannion):
             c["Qv"] = torch.empty_like(c["Yv"])
             _fused(c["Qv"], n, r, m1=c["Yv"], s1=L2invT[c["slv"]], use_triton=ut)
             c["Yu"] = c["Yv"] = None  # транзиенты больше не нужны - отдать аллокатору
+
+        # Одна проверка на раздел батча. Пересчитываем только проблемные
+        # стороны пар по исходному momentum, до построения ядра Ortho.
+        if unstable.any():
+            for c in ctx:
+                for basis, tangent, output, sl in (
+                    (c["U"], c["Up"], c["Qu"], c["sl"]),
+                    (c["V"], c["Vp"], c["Qv"], c["slv"]),
+                ):
+                    idx = unstable[sl].nonzero().flatten()
+                    if idx.numel():
+                        q, rr = _orth_complement(tangent.index_select(0, idx),
+                                                basis.index_select(0, idx))
+                        output.index_copy_(0, idx, q)
+                        Rfac[sl].index_copy_(0, idx, rr)
 
         # ---- фаза B (глобально): heavy ball C, Ortho через SVD ядра 2r x 2r ----
         C = beta * torch.cat([c["mC0"] for c in ctx]) + Cg
@@ -622,9 +664,11 @@ class RiemannionFast(Riemannion):
                 for i, (_A, B) in enumerate(bk.pairs):
                     self.state[B] = {
                         "step": bk.step[i],
-                        "U": bk.U[i].clone(), "sigma": bk.sigma[i].clone(),
-                        "V": bk.V[i].clone(), "mC": bk.mC[i].clone(),
-                        "mUp": bk.mUp[i].clone(), "mVp": bk.mVp[i].clone(),
+                        # Standard shallow state_dict views: torch.save handles shared
+                        # storage; do not retain a second full copy of GPU momentum.
+                        "U": bk.U[i], "sigma": bk.sigma[i],
+                        "V": bk.V[i], "mC": bk.mC[i],
+                        "mUp": bk.mUp[i], "mVp": bk.mVp[i],
                     }
 
     def state_dict(self):
@@ -637,20 +681,11 @@ class RiemannionFast(Riemannion):
         # Поэтому даже уже существующие бакеты обязательно пересобираются на
         # актуальных Parameter; старые ссылки использовать нельзя.
         self._buckets = None
-        self._build_buckets()
-        # импортируем по-парные состояния в заново привязанные бакеты
-        for buckets in self._buckets.values():
-            for bk in buckets:
-                for i, (_A, B) in enumerate(bk.pairs):
-                    st = self.state.get(B)
-                    if st and "U" in st:
-                        bk.U[i] = st["U"].to(bk.U.device)
-                        bk.sigma[i] = st["sigma"].to(bk.U.device)
-                        bk.V[i] = st["V"].to(bk.U.device)
-                        bk.mC[i] = st["mC"].to(bk.U.device)
-                        bk.mUp[i] = st["mUp"].to(bk.U.device)
-                        bk.mVp[i] = st["mVp"].to(bk.U.device)
-                        bk.step[i] = max(bk.step[i], int(st.get("step", 0)))
+        if not self._can_batch():
+            return
+        with _fp32_matmul():
+            self._build_buckets()
+        self._export_states()
 
 
 def riemannion_for_peft(model, lr=1e-4, momentum=0.9, weight_decay=0.00316,
