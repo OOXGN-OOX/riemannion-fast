@@ -5,7 +5,7 @@ message: "Software by OOXGN-OOX. Riemannion method by Bogachev et al."
 authors:
   - name: OOXGN-OOX
     website: https://github.com/OOXGN-OOX
-version: 0.1.0
+version: 0.1.0.post1
 license: MIT-0
 repository-code: https://github.com/OOXGN-OOX/riemannion-fast
 references:

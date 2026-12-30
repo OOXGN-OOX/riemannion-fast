@@ -1,11 +1,11 @@
-![Riemannion Fast — LoRA Optimizer](docs/figures/riemannion.svg)
+![Riemannion Fast — LoRA Optimizer](https://raw.githubusercontent.com/OOXGN-OOX/riemannion-fast/v0.1.0/docs/figures/riemannion.svg)
 
 <p align="center">
   <a href="#quick-start"><strong>Quick start</strong></a> &nbsp;·&nbsp;
-  <a href="docs/api.md">API</a> &nbsp;·&nbsp;
-  <a href="docs/algorithm.md">How it works</a> &nbsp;·&nbsp;
-  <a href="docs/benchmarks.md">Benchmarks</a> &nbsp;·&nbsp;
-  <a href="docs/testing.md">Tests</a>
+  <a href="https://github.com/OOXGN-OOX/riemannion-fast/blob/main/docs/api.md">API</a> &nbsp;·&nbsp;
+  <a href="https://github.com/OOXGN-OOX/riemannion-fast/blob/main/docs/algorithm.md">How it works</a> &nbsp;·&nbsp;
+  <a href="https://github.com/OOXGN-OOX/riemannion-fast/blob/main/docs/benchmarks.md">Benchmarks</a> &nbsp;·&nbsp;
+  <a href="https://github.com/OOXGN-OOX/riemannion-fast/blob/main/docs/testing.md">Tests</a>
 </p>
 
 **Riemannion Fast** is a PyTorch optimizer for LoRA fine-tuning. It optimizes the adapter product `B @ A` directly, batches updates across layers and keeps the matrices compact throughout the step.
@@ -18,11 +18,11 @@
 
 Riemannion Fast processed **104.9 input tokens/s** with Triton, or **3.22×** the training throughput of the Riemannion reference. The 4-bit model used 200 rank-16 LoRA pairs.
 
-![Qwen3.5-4B training throughput in input tokens per second. Fast 104.9, reference 32.6, fused AdamW 98.3 and AdaMuon 42.0.](benchmarks/results/rtx3060/training.png)
+![Qwen3.5-4B training throughput in input tokens per second. Fast 104.9, reference 32.6, fused AdamW 98.3 and AdaMuon 42.0.](https://raw.githubusercontent.com/OOXGN-OOX/riemannion-fast/v0.1.0/benchmarks/results/rtx3060/training.png)
 
 Median of three runs. Each run timed eight 64-token steps after two warm-up steps, including forward, backward and the optimizer update.
 
-[Optimizer timings by rank, peak memory and loss curves →](docs/benchmarks.md)
+[Optimizer timings by rank, peak memory and loss curves →](https://github.com/OOXGN-OOX/riemannion-fast/blob/main/docs/benchmarks.md)
 
 ## Quick start
 
@@ -60,16 +60,16 @@ The factory selects trainable pairs in the `default` adapter and initializes a f
 
 This starting point was tested on Stable Diffusion 1.5, SmolLM2-135M and Qwen2.5-0.5B with `rank = alpha = 16` and AdamW rates from `1e-4` to `2e-4`.
 
-[Adapter selection and checkpoint resume](docs/api.md) · [Device and rank requirements](docs/compatibility.md)
+[Adapter selection and checkpoint resume](https://github.com/OOXGN-OOX/riemannion-fast/blob/main/docs/api.md) · [Device and rank requirements](https://github.com/OOXGN-OOX/riemannion-fast/blob/main/docs/compatibility.md)
 
 ## Implementations
 
 | Optimizer | How it runs |
 | --- | --- |
-| [Riemannion](riemannion.py) | Reference PyTorch implementation, one adapter pair at a time |
-| [Riemannion Fast](riemannion_fast.py) | Batches compatible pairs on CUDA and uses the reference step on CPU |
+| [Riemannion](https://github.com/OOXGN-OOX/riemannion-fast/blob/main/riemannion.py) | Reference PyTorch implementation, one adapter pair at a time |
+| [Riemannion Fast](https://github.com/OOXGN-OOX/riemannion-fast/blob/main/riemannion_fast.py) | Batches compatible pairs on CUDA and uses the reference step on CPU |
 
-Fast uses Triton when available on CUDA. Set `use_triton=False` to use batched PyTorch. For high ranks, see [CPU SVD tuning](docs/api.md#high-ranks-on-cuda).
+Fast uses Triton when available on CUDA. Set `use_triton=False` to use batched PyTorch. For high ranks, see [CPU SVD tuning](https://github.com/OOXGN-OOX/riemannion-fast/blob/main/docs/api.md#high-ranks-on-cuda).
 
 ## Offline examples
 
@@ -89,4 +89,4 @@ Run these commands from the repository root. The CPU example needs only PyTorch.
 
 **Implementation** · [OOXGN-OOX](https://github.com/OOXGN-OOX) — PyTorch reference, batched updates and Triton kernels.
 
-[MIT-0 license](LICENSE) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/OOXGN-OOX/riemannion-fast/issues)
+[MIT-0 license](https://github.com/OOXGN-OOX/riemannion-fast/blob/main/LICENSE) · [Changelog](https://github.com/OOXGN-OOX/riemannion-fast/blob/main/CHANGELOG.md) · [Report an issue](https://github.com/OOXGN-OOX/riemannion-fast/issues)

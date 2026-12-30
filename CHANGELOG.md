@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0.post1 — 2026-12-30
+
+- Fix the cover, benchmark chart and documentation links on PyPI.
+- Add pip installation instructions and a starting learning rate for LoRA adapters when switching from AdamW.
+
 ## 0.1.0 — 2026-12-29
 
 - Fit fixed-rank LoRA adapters with a reference PyTorch step or batched CUDA updates. Optional Triton kernels fuse factor updates and accumulate Gram products in blocks.

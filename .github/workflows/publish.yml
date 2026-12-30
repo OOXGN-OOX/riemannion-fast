@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Published release tag (vX.Y.Z)
+        description: Release tag (vX.Y.Z or vX.Y.Z.postN)
         required: true
         type: string
       run_id:
-        description: Successful Test and build run that supplied the release assets
+        description: Successful Test and build run for the tagged commit
         required: true
         type: string
 
@@ -36,20 +36,34 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$ && "$RUN_ID" =~ ^[0-9]+$ ]]
+          base=${TAG%%.post*}
+          gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null
           sha=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
           gh api "repos/$GH_REPO/actions/runs/$RUN_ID" | jq -e --arg sha "$sha" '
             .path == ".github/workflows/tests.yml" and .event == "push" and
             .conclusion == "success" and .head_sha == $sha'
-          gh release view "$TAG" --json isDraft,isPrerelease | jq -e '
+          gh release view "$base" --json isDraft,isPrerelease | jq -e '
             .isDraft == false and .isPrerelease == false'
           gh run download "$RUN_ID" --name "riemannion-fast-$sha" --dir verified
           wheel="riemannion_fast-${TAG#v}-py3-none-any.whl"
           sdist="riemannion_fast-${TAG#v}.tar.gz"
-          gh release download "$TAG" --pattern "$wheel" --pattern "$sdist" --dir dist
-          for file in "$wheel" "$sdist"; do
-            cmp "verified/$file" "dist/$file"
-          done
+          if [[ "$TAG" == "$base" ]]; then
+            gh release download "$TAG" --pattern "$wheel" --pattern "$sdist" --dir dist
+            for file in "$wheel" "$sdist"; do
+              cmp "verified/$file" "dist/$file"
+            done
+          else
+            # Documentation post-releases must keep the original optimizer modules.
+            original="riemannion_fast-${base#v}-py3-none-any.whl"
+            gh release download "$base" --pattern "$original"
+            for module in riemannion.py riemannion_fast.py; do
+              unzip -p "$original" "$module" > original.py
+              unzip -p "verified/$wheel" "$module" | cmp original.py -
+            done
+            mkdir dist
+            cp "verified/$wheel" "verified/$sdist" dist/
+          fi
           (cd dist && sha256sum --strict --check ../verified/SHA256SUMS)
       - name: Publish wheel and source distribution
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
