@@ -40,7 +40,12 @@ Install the integration with `python -m pip install ".[peft]"`. Attach a LoRA ad
 ```python
 from riemannion_fast import riemannion_for_peft
 
-optimizer = riemannion_for_peft(model, lr=1e-4, seed=7)
+adamw_lr = 2e-4
+optimizer = riemannion_for_peft(model, lr=adamw_lr, seed=7)
+for group in optimizer.param_groups:
+    if group["lora_pair"]:
+        group["lr"] = 5 * adamw_lr
+
 model.train()
 
 for batch in dataloader:
@@ -51,6 +56,10 @@ for batch in dataloader:
 ```
 
 The factory selects trainable pairs in the `default` adapter and initializes a fresh zero B with a small full-rank update. Other trainable parameters use AdamW. Each pair requires `2 * rank <= min(input_size, output_size)`.
+
+**Learning rate.** When switching from AdamW, try **5× your LoRA learning rate** as a starting point. For example, use `1e-3` for Riemannion Fast if you use `2e-4` for AdamW. The example keeps other trainable parameters at the AdamW rate.
+
+This starting point was tested on Stable Diffusion 1.5, SmolLM2-135M and Qwen2.5-0.5B with `rank = alpha = 16` and AdamW rates from `1e-4` to `2e-4`.
 
 [Adapter selection and checkpoint resume](docs/api.md) · [Device and rank requirements](docs/compatibility.md)
 
