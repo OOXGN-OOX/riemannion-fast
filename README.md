@@ -26,16 +26,15 @@ Median of three runs. Each run timed eight 64-token steps after two warm-up step
 
 ## Quick start
 
-Install [PyTorch 2.6+](https://pytorch.org/get-started/locally/) for your hardware with **Python 3.10+**. From the repository root, install the package and try the CPU example.
+With **Python 3.10+**, install [PyTorch 2.6+](https://pytorch.org/get-started/locally/) for your hardware, then install Riemannion Fast from [PyPI](https://pypi.org/project/riemannion-fast/).
 
 ```bash
-python -m pip install .
-python -m examples.minimal
+python -m pip install riemannion-fast
 ```
 
 ### Train a PEFT adapter
 
-Install the integration with `python -m pip install ".[peft]"`. Attach a LoRA adapter to your model and create the optimizer **before the first forward pass**.
+Install the integration with `python -m pip install "riemannion-fast[peft]"`. Attach a LoRA adapter to your model and create the optimizer **before the first forward pass**.
 
 ```python
 from riemannion_fast import riemannion_for_peft
@@ -74,10 +73,11 @@ Fast uses Triton when available on CUDA. Set `use_triton=False` to use batched P
 
 ## Offline examples
 
-The PEFT examples build a tiny model locally. Run them from the checkout with the `peft` extra installed.
+Run these commands from the repository root. The CPU example needs only PyTorch. The other examples use the `peft` extra and build a tiny model locally.
 
 | Task | Command |
 | --- | --- |
+| Fit a low-rank matrix on CPU | `python -m examples.minimal` |
 | Fit a LoRA adapter | `python -m examples.peft_lora` |
 | Initialize from a loss batch | `python -m examples.loi_initialization` |
 | Verify the first step after resume | `python -m examples.checkpoint_resume` |
